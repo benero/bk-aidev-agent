@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from aidev_agent_adapter.services.openclaw import (
+    DEFAULT_MAX_CONCURRENT_TURNS,
     GATEWAY_PORT,
     configure_gateway,
     run_runner_with_gateway,
@@ -65,16 +66,20 @@ def test_configure_otel_skips_missing_plugin_directory(monkeypatch, tmp_path):
     assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in settings.engine_env
 
 
-def test_configure_gateway_disables_runtime_hot_reload():
+def test_configure_gateway_disables_runtime_hot_reload_and_hardens_defaults():
     settings = SimpleNamespace(
+        prompt_timeout=300,
+        engine_env={"OPENCLAW_SKIP_CHANNELS": "0"},
         native_config={
             "gateway": {
                 "mode": "remote",
                 "bind": "0.0.0.0",
                 "port": 9999,
                 "reload": {"mode": "hybrid"},
-            }
-        }
+                "controlUi": {"enabled": True},
+            },
+            "channels": {"discord": {"enabled": True}},
+        },
     )
     configure_gateway(settings)
     assert settings.native_config["gateway"] == {
@@ -82,4 +87,40 @@ def test_configure_gateway_disables_runtime_hot_reload():
         "bind": "loopback",
         "port": GATEWAY_PORT,
         "reload": {"mode": "off"},
+        "controlUi": {"enabled": False},
     }
+    assert "channels" not in settings.native_config
+    assert settings.native_config["agents"]["defaults"] == {
+        "skipBootstrap": True,
+        "maxConcurrent": DEFAULT_MAX_CONCURRENT_TURNS,
+        "timeoutSeconds": 300,
+    }
+    assert DEFAULT_MAX_CONCURRENT_TURNS == 10
+    assert settings.native_config["logging"] == {"redactSensitive": "tools"}
+    assert settings.engine_env == {
+        "OPENCLAW_SKIP_CHANNELS": "1",
+        "OPENCLAW_SKIP_CRON": "1",
+        "OPENCLAW_DISABLE_BONJOUR": "1",
+        "OPENCLAW_NO_AUTO_UPDATE": "1",
+        "OPENCLAW_SKIP_BROWSER_CONTROL_SERVER": "1",
+    }
+
+
+def test_configure_gateway_preserves_explicit_optional_overrides():
+    settings = SimpleNamespace(
+        prompt_timeout=450,
+        engine_env={"OPENCLAW_SKIP_BROWSER_CONTROL_SERVER": "0"},
+        native_config={
+            "agents": {"defaults": {"maxConcurrent": 6, "timeoutSeconds": 600, "skipBootstrap": False}},
+            "logging": {"redactSensitive": "all"},
+        },
+    )
+    configure_gateway(settings)
+    assert settings.native_config["agents"]["defaults"] == {
+        "skipBootstrap": True,
+        "maxConcurrent": 6,
+        "timeoutSeconds": 600,
+    }
+    assert settings.native_config["logging"] == {"redactSensitive": "all"}
+    assert settings.engine_env["OPENCLAW_SKIP_BROWSER_CONTROL_SERVER"] == "0"
+    assert settings.engine_env["OPENCLAW_SKIP_CHANNELS"] == "1"

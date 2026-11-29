@@ -286,9 +286,9 @@ class ConfigSynchronizer:
             defaults = agents_cfg.get("defaults") if isinstance(agents_cfg.get("defaults"), dict) else {}
             agents_cfg["defaults"] = defaults
             defaults["workspace"] = str(final / "workspace")
+            defaults["skipBootstrap"] = True
             if shared is not None:
                 defaults["workspace"] = str(shared)
-                defaults["skipBootstrap"] = True
             if bundle.model_code:
                 name = self.settings.openclaw_model_provider
                 models_cfg = config.get("models") if isinstance(config.get("models"), dict) else {}
@@ -299,7 +299,6 @@ class ConfigSynchronizer:
                 provider.setdefault("headers", {})["X-Model-Name"] = bundle.model_code
                 provider["models"] = [{"id": bundle.model_code, "name": bundle.model_code}]
                 defaults["model"] = f"{name}/{bundle.model_code}"
-                defaults["skipBootstrap"] = True
             config.setdefault("mcp", {})["servers"] = servers
             write_private(stage / "openclaw.json", json.dumps(config, ensure_ascii=False, indent=2))
         else:

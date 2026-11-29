@@ -28,16 +28,48 @@ from ..telemetry.otel import configure_otel
 logger = logging.getLogger(__name__)
 GATEWAY_PORT = 18789
 GATEWAY_READY_TIMEOUT = 100
+DEFAULT_MAX_CONCURRENT_TURNS = 10
+_SANDBOX_DEFAULT_ENV = {
+    "OPENCLAW_SKIP_CRON": "1",
+    "OPENCLAW_DISABLE_BONJOUR": "1",
+    "OPENCLAW_NO_AUTO_UPDATE": "1",
+    "OPENCLAW_SKIP_BROWSER_CONTROL_SERVER": "1",
+}
 
 
 def configure_gateway(settings: Settings) -> None:
-    """强制 OpenClaw Gateway 仅监听本机回环并关闭运行期热重载，防止配置变更中断在途 ACP 会话。"""
+    """收口沙箱内 OpenClaw 运行配置：仅回环 ACP 调用、关闭热重载/后台子系统、限制并发与超时并开启日志脱敏。"""
     settings.native_config["gateway"] = {
         "mode": "local",
         "bind": "loopback",
         "port": GATEWAY_PORT,
         "reload": {"mode": "off"},
+        "controlUi": {"enabled": False},
     }
+    # OpenClaw 沙箱不开放自身 channels 功能，所有调用统一经 ACP 进入。
+    settings.native_config.pop("channels", None)
+
+    agents_cfg = settings.native_config.get("agents")
+    if not isinstance(agents_cfg, dict):
+        agents_cfg = {}
+        settings.native_config["agents"] = agents_cfg
+    defaults = agents_cfg.get("defaults")
+    if not isinstance(defaults, dict):
+        defaults = {}
+        agents_cfg["defaults"] = defaults
+    defaults["skipBootstrap"] = True
+    defaults.setdefault("maxConcurrent", DEFAULT_MAX_CONCURRENT_TURNS)
+    defaults.setdefault("timeoutSeconds", max(1, int(settings.prompt_timeout)))
+
+    logging_cfg = settings.native_config.get("logging")
+    if not isinstance(logging_cfg, dict):
+        logging_cfg = {}
+        settings.native_config["logging"] = logging_cfg
+    logging_cfg.setdefault("redactSensitive", "tools")
+
+    settings.engine_env["OPENCLAW_SKIP_CHANNELS"] = "1"
+    for key, value in _SANDBOX_DEFAULT_ENV.items():
+        settings.engine_env.setdefault(key, value)
 
 
 def install_user_config(settings: Settings, snapshot: Snapshot, user_root: Path) -> Snapshot:

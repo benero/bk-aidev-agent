@@ -24,6 +24,8 @@ async def test_platform_to_native_profile(settings, platform, engine):
         else yaml.safe_load((snapshot.path / "config.yaml").read_text())
     )
     servers = config["mcp"]["servers"] if engine == "openclaw" else config["mcp_servers"]
+    if engine == "openclaw":
+        assert config["agents"]["defaults"]["skipBootstrap"] is True
     assert servers["docs"]["toolFilter" if engine == "openclaw" else "tools"]["include"] == ["search"]
     assert (settings.root / "current").resolve() == snapshot.path
     assert (await sync.sync()).revision == snapshot.revision

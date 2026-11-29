@@ -9,7 +9,9 @@
   "openclaw_model_provider": "bkaidev",
   "native_config": {
     "plugins": {"allow": ["openai"]},
-    "gateway": {"mode": "local", "reload": {"mode": "off"}},
+    "gateway": {"mode": "local", "reload": {"mode": "off"}, "controlUi": {"enabled": false}},
+    "agents": {"defaults": {"skipBootstrap": true, "maxConcurrent": 10, "timeoutSeconds": 300}},
+    "logging": {"redactSensitive": "tools"},
     "models": {"providers": {"bkaidev": {
       "baseUrl": "https://model-gateway.example.com/v1",
       "api": "openai-completions",
