@@ -4,7 +4,12 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from aidev_agent_adapter.services.openclaw import run_runner_with_gateway, wait_for_gateway
+from aidev_agent_adapter.services.openclaw import (
+    GATEWAY_PORT,
+    configure_gateway,
+    run_runner_with_gateway,
+    wait_for_gateway,
+)
 from aidev_agent_adapter.telemetry import otel
 from aidev_agent_adapter.telemetry.otel import configure_otel
 
@@ -58,3 +63,23 @@ def test_configure_otel_skips_missing_plugin_directory(monkeypatch, tmp_path):
     meter_provider.shutdown()
     assert "diagnostics" not in settings.native_config
     assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in settings.engine_env
+
+
+def test_configure_gateway_disables_runtime_hot_reload():
+    settings = SimpleNamespace(
+        native_config={
+            "gateway": {
+                "mode": "remote",
+                "bind": "0.0.0.0",
+                "port": 9999,
+                "reload": {"mode": "hybrid"},
+            }
+        }
+    )
+    configure_gateway(settings)
+    assert settings.native_config["gateway"] == {
+        "mode": "local",
+        "bind": "loopback",
+        "port": GATEWAY_PORT,
+        "reload": {"mode": "off"},
+    }

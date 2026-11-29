@@ -30,6 +30,16 @@ GATEWAY_PORT = 18789
 GATEWAY_READY_TIMEOUT = 100
 
 
+def configure_gateway(settings: Settings) -> None:
+    """强制 OpenClaw Gateway 仅监听本机回环并关闭运行期热重载，防止配置变更中断在途 ACP 会话。"""
+    settings.native_config["gateway"] = {
+        "mode": "local",
+        "bind": "loopback",
+        "port": GATEWAY_PORT,
+        "reload": {"mode": "off"},
+    }
+
+
 def install_user_config(settings: Settings, snapshot: Snapshot, user_root: Path) -> Snapshot:
     # Persist configuration separately from SQLite. Credentials are resolved per sandbox start.
     user_root = private_directory(user_root)
@@ -129,7 +139,7 @@ async def run(config: Path, prompt: str | None) -> None:
     binary = shutil.which("openclaw")
     if not binary:
         raise RuntimeError("install openclaw in the sandbox first")
-    settings.native_config["gateway"] = {"mode": "local", "bind": "loopback", "port": GATEWAY_PORT}
+    configure_gateway(settings)
 
     otel_providers = None
     endpoint = os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT")
