@@ -1,28 +1,96 @@
 import json
 
 import pytest
-from aidev_agent_adapter.runtimes.openclaw.runner import install_user_config
+from aidev_agent_adapter.runtimes.openclaw import spec as openclaw_spec
+from aidev_agent_adapter.runtimes.openclaw.spec import OpenClawSpec
 from aidev_agent_adapter.services import adapter as adapter_module
-from aidev_agent_adapter.services.config_sync import Snapshot
+from aidev_agent_adapter.services import config_sync
+from aidev_agent_adapter.services.config_sync import ConfigSynchronizer
 
 
-def test_persistent_config_replacement_preserves_data_and_hides_headers(settings, tmp_path):
-    user = tmp_path / "user"
-    user.mkdir()
+@pytest.fixture
+def sandbox_layout(settings, tmp_path, monkeypatch):
+    settings.mounted_storage = True
+    app = tmp_path / "app"
+    root = app / ".agent-config"
+    root.mkdir(parents=True)
+    agent = app / "agent"
+    agent.symlink_to(root / "current", target_is_directory=True)
+    project = app / "workspace"
+    project.mkdir()
+    (project / "AGENTS.md").write_text("project instructions\n")
+    monkeypatch.setattr(OpenClawSpec, "agent_dir", agent)
+    monkeypatch.setattr(openclaw_spec, "PROJECT_WORKSPACE", project)
+    monkeypatch.setattr(config_sync, "AGENT_VOLUME", app / ".storage" / "agent")
+    return app
+
+
+@pytest.mark.parametrize("preview", [True, False], ids=["draft", "published"])
+async def test_openclaw_configuration_is_separate_from_project_and_user_state(
+    settings, api_data, platform, sandbox_layout, preview
+):
+    app = sandbox_layout
+    agent = app / "agent"
+    project = app / "workspace"
+    user = app / ".storage" / "user"
     state = user / "state"
-    state.mkdir()
-    (state / "memory.sqlite").write_bytes(b"test-state")
-    source = tmp_path / "source"
-    source.mkdir()
-    config = {"mcp": {"servers": {"demo": {"headers": {"Authorization": "test-value"}}}}}
-    (source / "openclaw.json").write_text(json.dumps(config))
-    snapshot = Snapshot(source, "test", "openclaw")
-    result = install_user_config(settings, snapshot, user)
-    result = install_user_config(settings, result, user)
-    assert result.environment["OPENCLAW_CONFIG_PATH"] == str(user / "openclaw.json")
-    assert "test-value" not in (user / "openclaw.json").read_text()
-    assert settings.engine_env["AIDEV_MCP_0_HEADER_0"] == "test-value"
-    assert (state / "memory.sqlite").read_bytes() == b"test-state"
+    state.mkdir(parents=True)
+    (state / "memory.sqlite").write_bytes(b"previous state")
+    (user / "openclaw.json").write_text("previous configuration")
+    api_data["agent"]["mcp_server_config"]["mcpServers"]["docs"]["headers"] = {"X-Example": "header-value"}
+    if preview:
+        platform.preview_config = api_data["agent"]
+        expected_prompt = "Be helpful"
+        expected_skill = "---\nname: sample\ndescription: test\n---\nInstruction"
+    else:
+        published = config_sync.AGENT_VOLUME / "revisions" / ("1" * 64)
+        (published / "skills" / "sample").mkdir(parents=True)
+        (config_sync.AGENT_VOLUME / "current").symlink_to(published)
+        (published / "agent.yaml").write_text("tenant_id: tenant\nagent_code: agent\nversion: 1.0.0")
+        expected_prompt = "Published agent"
+        (published / "AGENTS.md").write_text(expected_prompt)
+        (published / "SOUL.md").write_text("Published personality")
+        expected_skill = "Published Skill"
+        (published / "skills" / "sample" / "SKILL.md").write_text(expected_skill)
+
+    synchronizer = ConfigSynchronizer(settings, platform)
+    snapshot = await synchronizer.sync()
+    assert (await synchronizer.sync()).revision == snapshot.revision
+    assert snapshot.environment["OPENCLAW_CONFIG_PATH"] == str(agent / "openclaw.json")
+    native = json.loads((agent / "openclaw.json").read_text())
+    assert native["agents"]["defaults"]["workspace"] == str(agent)
+    assert native["agents"]["defaults"]["cwd"] == str(project)
+    assert (agent / "AGENTS.md").read_text() == expected_prompt
+    assert (agent / "skills" / "sample" / "SKILL.md").read_text() == expected_skill
+    if not preview:
+        assert (agent / "SOUL.md").read_text() == "Published personality"
+    assert native["mcp"]["servers"]["docs"]["headers"]["X-Example"] == "${AIDEV_MCP_0_HEADER_0}"
+    assert "header-value" not in (agent / "mcp.json").read_text()
+    assert settings.engine_env["AIDEV_MCP_0_HEADER_0"] == "header-value"
+    assert (project / "AGENTS.md").read_bytes() == b"project instructions\n"
+    assert (state / "memory.sqlite").read_bytes() == b"previous state"
+    assert (user / "openclaw.json").read_text() == "previous configuration"
+    await platform.close()
+
+
+@pytest.mark.parametrize("roster", ["entries", "list"])
+async def test_native_agent_entry_cannot_override_mounted_directories(
+    settings, platform, api_data, sandbox_layout, roster
+):
+    platform.preview_config = api_data["agent"]
+    old_paths = {"cwd": "/old/project", "workspace": "/old/agent"}
+    settings.native_config["agents"] = {
+        roster: {"demo": old_paths, "other": {}}
+        if roster == "entries"
+        else [{"id": "demo", **old_paths}, {"id": "other"}]
+    }
+    snapshot = await ConfigSynchronizer(settings, platform).sync()
+    agents = json.loads((snapshot.path / "openclaw.json").read_text())["agents"]
+    entries = agents[roster].values() if roster == "entries" else agents[roster]
+    for entry in entries:
+        assert entry["workspace"] == str(sandbox_layout / "agent")
+        assert entry["cwd"] == str(sandbox_layout / "workspace")
+    await platform.close()
 
 
 async def test_artifact_directories_separate_sessions(adapter, tmp_path, monkeypatch):

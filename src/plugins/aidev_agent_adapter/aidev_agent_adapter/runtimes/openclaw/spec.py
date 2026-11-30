@@ -7,12 +7,13 @@ from typing import Any
 from ..base import RuntimeSpec, validate_mcp_server
 from ...enums import EngineType
 from ...exceptions import PlatformError
-from ...packages.storage import write_private
+from ...packages.storage import PROJECT_WORKSPACE, write_private
 from ...protocols.models import Bundle, Settings
 
 
 class OpenClawSpec(RuntimeSpec):
     engine = EngineType.OPENCLAW
+    agent_dir = Path("/app/agent")
 
     def managed_files(self) -> list[str]:
         return ["openclaw.json", "workspace/SOUL.md", "workspace/skills"]
@@ -33,7 +34,7 @@ class OpenClawSpec(RuntimeSpec):
             # Native config belongs to a dedicated engine profile, not the user's global config.
             entry: dict[str, Any] = {
                 "url": url,
-                "headers": headers,
+                "headers": dict(headers),
                 "transport": "streamable-http" if transport == "http" else transport,
             }
             if selected is not None:
@@ -58,7 +59,27 @@ class OpenClawSpec(RuntimeSpec):
         config["agents"] = agents_cfg
         defaults = agents_cfg.get("defaults") if isinstance(agents_cfg.get("defaults"), dict) else {}
         agents_cfg["defaults"] = defaults
-        defaults["workspace"] = str(shared) if shared is not None else str(final / "workspace")
+        if settings.mounted_storage:
+            directories = {"workspace": str(self.agent_dir), "cwd": str(PROJECT_WORKSPACE)}
+            defaults.update(directories)
+            # 显式登记的引擎 Agent 会优先使用自身目录，多 Agent 的缺省 workspace 还会追加 Agent ID。
+            entries = agents_cfg.get("entries", {})
+            legacy = agents_cfg.get("list", [])
+            if not isinstance(entries, dict) or not isinstance(legacy, list):
+                raise PlatformError("invalid OpenClaw agent roster")
+            for entry in (*entries.values(), *legacy):
+                if not isinstance(entry, dict):
+                    raise PlatformError("invalid OpenClaw agent entry")
+                entry.update(directories)
+            for index, name in enumerate(sorted(mcp_servers)):
+                server = mcp_servers[name]
+                for position, (key, value) in enumerate(sorted(server["headers"].items())):
+                    variable = f"AIDEV_MCP_{index}_HEADER_{position}"
+                    settings.engine_env[variable] = value
+                    server["headers"][key] = "${" + variable + "}"
+            write_private(stage / "mcp.json", json.dumps({"mcpServers": mcp_servers}, ensure_ascii=False, indent=2))
+        else:
+            defaults["workspace"] = str(final / "workspace")
         defaults["skipBootstrap"] = True
         if bundle.model_code:
             name = settings.openclaw_model_provider

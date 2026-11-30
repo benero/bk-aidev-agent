@@ -14,7 +14,7 @@ from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapProp
 
 from .config_sync import Snapshot
 from .journal import Journal
-from ..packages.storage import private_directory
+from ..packages.storage import PROJECT_WORKSPACE, private_directory
 from ..protocols.events import EventMapper
 from ..protocols.models import Settings
 
@@ -61,6 +61,10 @@ class Adapter:
         for signal in self._run_signals.get(run_id, ()):
             signal.set()
 
+    @property
+    def working_directory(self) -> Path:
+        return PROJECT_WORKSPACE if self.settings.mounted_storage else self.snapshot.workspace
+
     def session_directory(self, thread_id: str) -> Path:
         if not self.settings.mounted_storage:
             return self.snapshot.workspace
@@ -98,7 +102,7 @@ class Adapter:
                     self,
                     *command,
                     env=environment,
-                    cwd=Path("/app/workspace") if self.settings.mounted_storage else self.snapshot.workspace,
+                    cwd=self.working_directory,
                     transport_kwargs={"stderr": asyncio.subprocess.DEVNULL},
                 )
             )
@@ -217,9 +221,13 @@ class Adapter:
                 self.journal.abort(run_id, "SESSION_NOT_RECOVERABLE", "ACP session context cannot be recovered")
                 return
             async with asyncio.timeout(self.settings.prompt_timeout):
+                if self.settings.mounted_storage:
+                    # ACP 进程由多会话共享，产物目录随本轮请求传递。
+                    artifact_dir = self.session_directory(thread_id)
+                    text = f"[Save this session's output artifacts in {artifact_dir}/]\n\n{text}"
                 connection = await self._ensure_connected()
                 if thread_id not in self._sessions:
-                    session = await connection.new_session(cwd=str(self.session_directory(thread_id)), mcp_servers=[])
+                    session = await connection.new_session(cwd=str(self.working_directory), mcp_servers=[])
                     self._sessions[thread_id] = session.session_id
                 session_id = self._sessions[thread_id]
                 self._active[session_id] = entry

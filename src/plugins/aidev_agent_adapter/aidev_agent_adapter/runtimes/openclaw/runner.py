@@ -74,7 +74,7 @@ def configure_gateway(settings: Settings) -> None:
 
 
 def install_user_config(settings: Settings, snapshot: Snapshot, user_root: Path) -> Snapshot:
-    # Persist configuration separately from SQLite. Credentials are resolved per sandbox start.
+    """Compatibility helper for older standalone integrations that request a persisted profile."""
     user_root = private_directory(user_root)
     config = json.loads((snapshot.path / "openclaw.json").read_text(encoding="utf-8"))
     for index, server in enumerate(config.get("mcp", {}).get("servers", {}).values()):
@@ -188,9 +188,6 @@ async def run(config: Path, prompt: str | None) -> None:
         await client.close()
     if prompt is None:
         os.environ.pop("AIDEV_ACCESS_TOKEN", None)
-
-    if settings.mounted_storage:
-        snapshot = install_user_config(settings, snapshot, Path("/app/.storage/user"))
 
     # Both processes share the same user-private state, token and immutable config.
     settings.engine_env.update(

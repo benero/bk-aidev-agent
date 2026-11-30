@@ -22,6 +22,7 @@ from ..exceptions import PlatformError
 from ..packages.storage import directory_fd, private_directory, write_private
 from ..protocols.models import Bundle, Settings
 from ..runtimes.base import NAME
+from ..runtimes.openclaw.spec import OpenClawSpec
 from ..runtimes.specs import get_runtime_spec
 
 AGENT_VOLUME = Path("/app/.storage/agent")
@@ -107,7 +108,17 @@ class ConfigSynchronizer:
         self.settings = settings
         self.platform = platform
         self.spec = get_runtime_spec(settings.engine)
-        self.root = private_directory(settings.root)
+        self.mounted_openclaw = settings.mounted_storage and isinstance(self.spec, OpenClawSpec)
+        root = settings.root
+        if self.mounted_openclaw:
+            root = OpenClawSpec.agent_dir.parent / ".agent-config"
+            if (
+                not root.is_dir()
+                or not OpenClawSpec.agent_dir.is_symlink()
+                or (OpenClawSpec.agent_dir.readlink() != root / "current")
+            ):
+                raise ValueError("OpenClaw sandbox image requires /app/agent linked to /app/.agent-config/current")
+        self.root = private_directory(root)
         self._lock = asyncio.Lock()
 
     async def sync(self) -> Snapshot:
@@ -129,8 +140,11 @@ class ConfigSynchronizer:
                 else:
                     write_private(owner, json.dumps({"identity": self.settings.identity}))
                 bundle = await self.platform.fetch()
-                packages = [(skill, await self.platform.download(skill)) for skill in bundle.skills]
-                return self._publish(bundle, packages)
+                shared = self._shared_workspace()
+                packages = []
+                if not self.mounted_openclaw or shared is None:
+                    packages = [(skill, await self.platform.download(skill)) for skill in bundle.skills]
+                return self._publish(bundle, packages, shared)
 
     def _shared_workspace(self) -> Path | None:
         if not self.settings.mounted_storage or self.platform.preview_config is not None:
@@ -168,10 +182,9 @@ class ConfigSynchronizer:
             identity["model"] = [self.settings.openclaw_model_provider, bundle.model_code]
         return hashlib.sha256(json.dumps(identity, sort_keys=True).encode("utf-8")).hexdigest()
 
-    def _publish(self, bundle: Bundle, packages: list[tuple[dict, bytes]]) -> Snapshot:
+    def _publish(self, bundle: Bundle, packages: list[tuple[dict, bytes]], shared: Path | None) -> Snapshot:
         stage = Path(tempfile.mkdtemp(prefix=".staging-", dir=self.root))
         try:
-            shared = self._shared_workspace()
             revision = self._compute_revision(bundle, packages, shared)
             final = self.root / revision
             self._render(stage, final, bundle, packages, shared)
@@ -198,13 +211,16 @@ class ConfigSynchronizer:
             os.replace(temporary_link, self.root / "current")
             with directory_fd(self.root) as descriptor:
                 os.fsync(descriptor)
-            return Snapshot(final, revision, self.settings.engine)
+            engine_config = OpenClawSpec.agent_dir / "openclaw.json" if self.mounted_openclaw else None
+            return Snapshot(final, revision, self.settings.engine, engine_config)
         finally:
             if stage.exists():
                 shutil.rmtree(stage)
 
     def _verify_managed_files(self, stage: Path, final: Path) -> None:
         managed = [*self.spec.managed_files(), "manifest.json"]
+        if self.mounted_openclaw:
+            managed = ["manifest.json", "openclaw.json", "mcp.json", "AGENTS.md", "SOUL.md", "skills", "plugins"]
         for name in managed:
             expected, actual = stage / name, final / name
             if any(part.is_symlink() for part in (actual, *actual.parents)):
@@ -230,10 +246,18 @@ class ConfigSynchronizer:
     def _render(
         self, stage: Path, final: Path, bundle: Bundle, packages: list[tuple[dict, bytes]], shared: Path | None
     ) -> None:
-        (stage / "workspace").mkdir(mode=0o700)
-        if bundle.prompt is not None:
-            write_private(self.spec.prompt_path(stage), bundle.prompt)
-        skills_dir = self.spec.skills_dir(stage)
+        if self.mounted_openclaw:
+            if shared is not None:
+                for name in ("AGENTS.md", "SOUL.md", "skills", "plugins"):
+                    self._copy_published_resource(shared / name, stage / name)
+            elif bundle.prompt is not None:
+                write_private(stage / "AGENTS.md", bundle.prompt)
+            skills_dir = stage / "skills"
+        else:
+            (stage / "workspace").mkdir(mode=0o700)
+            if bundle.prompt is not None:
+                write_private(self.spec.prompt_path(stage), bundle.prompt)
+            skills_dir = self.spec.skills_dir(stage)
         for skill, data in packages:
             name = skill.get("skill_code", "")
             if not NAME.fullmatch(name) or (skills_dir / name).exists():
@@ -241,3 +265,19 @@ class ConfigSynchronizer:
             unpack_skill(data, skills_dir / name, self.settings.max_download_bytes)
         servers = self.spec.render_mcp(bundle.mcp_servers)
         self.spec.render_config(stage, final, self.settings, bundle, servers, shared)
+
+    @classmethod
+    def _copy_published_resource(cls, source: Path, target: Path) -> None:
+        """从固定的已发布资源版本复制文件，拒绝越出卷中快照的链接。"""
+        if source.is_symlink():
+            raise PlatformError("unexpected symlink in published agent resource")
+        if source.is_dir():
+            target.mkdir(mode=0o700)
+            for item in source.iterdir():
+                cls._copy_published_resource(item, target / item.name)
+        elif source.is_file():
+            write_private(target, source.read_bytes())
+            if source.stat().st_mode & stat.S_IXUSR:
+                target.chmod(0o700)
+        elif source.exists():
+            raise PlatformError("unexpected file type in published agent resource")
