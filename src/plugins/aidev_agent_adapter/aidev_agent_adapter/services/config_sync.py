@@ -17,13 +17,14 @@ from typing import Any
 
 import yaml
 
-from ..api.platform import PlatformClient, origin
+from ..api.platform import PlatformClient
 from ..exceptions import PlatformError
 from ..packages.storage import directory_fd, private_directory, write_private
 from ..protocols.models import Bundle, Settings
+from ..runtimes.base import NAME
+from ..runtimes.specs import get_runtime_spec
 
 AGENT_VOLUME = Path("/app/.storage/agent")
-NAME = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$")
 _READ_CHUNK_SIZE = 65536
 
 
@@ -82,40 +83,7 @@ def unpack_skill(data: bytes, destination: Path, limit: int) -> None:
 
 
 def render_mcp(servers: dict[str, dict[str, Any]], engine: str) -> dict[str, dict[str, Any]]:
-    result: dict[str, dict[str, Any]] = {}
-    for name, server in servers.items():
-        if not NAME.fullmatch(name):
-            raise ValueError("invalid MCP name")
-        if server.get("command"):
-            raise ValueError("platform-provided stdio MCP requires a separately approved launcher")
-        url = server.get("url")
-        if not isinstance(url, str) or not url.startswith("https://"):
-            raise ValueError("remote MCP must use HTTPS")
-        origin(url)
-        transport = server.get("transport", "streamable_http").replace("_", "-")
-        if transport not in {"sse", "streamable-http", "http"}:
-            raise ValueError("unsupported MCP transport")
-        headers = server.get("headers") or {}
-        if any(not isinstance(k, str) or not isinstance(v, str) for k, v in headers.items()):
-            raise ValueError("invalid MCP headers")
-        # Native config belongs to a dedicated engine profile, not the user's global config.
-        entry: dict[str, Any] = {"url": url, "headers": headers}
-        if engine == "openclaw":
-            entry["transport"] = "streamable-http" if transport == "http" else transport
-        elif transport == "sse":
-            entry["transport"] = "sse"
-        selected = server.get("selected_tools")
-        if selected is not None:
-            if not isinstance(selected, list) or any(
-                not isinstance(tool, str) or not tool or any(c in tool for c in "*?[") for tool in selected
-            ):
-                raise ValueError("MCP selected_tools must contain literal tool names")
-            if not selected:
-                entry["enabled"] = False
-            else:
-                entry["toolFilter" if engine == "openclaw" else "tools"] = {"include": selected}
-        result[name] = entry
-    return result
+    return get_runtime_spec(engine).render_mcp(servers)
 
 
 @dataclass(frozen=True)
@@ -131,15 +99,14 @@ class Snapshot:
 
     @property
     def environment(self) -> dict[str, str]:
-        if self.engine == "openclaw":
-            return {"OPENCLAW_CONFIG_PATH": str(self.engine_config or self.path / "openclaw.json")}
-        return {"HERMES_HOME": str(self.path)}
+        return get_runtime_spec(self.engine).snapshot_environment(self.path, self.engine_config)
 
 
 class ConfigSynchronizer:
     def __init__(self, settings: Settings, platform: PlatformClient):
         self.settings = settings
         self.platform = platform
+        self.spec = get_runtime_spec(settings.engine)
         self.root = private_directory(settings.root)
         self._lock = asyncio.Lock()
 
@@ -237,12 +204,7 @@ class ConfigSynchronizer:
                 shutil.rmtree(stage)
 
     def _verify_managed_files(self, stage: Path, final: Path) -> None:
-        managed = (
-            ["openclaw.json", "workspace/SOUL.md", "workspace/skills"]
-            if self.settings.engine == "openclaw"
-            else ["config.yaml", "SOUL.md", "skills"]
-        )
-        managed.append("manifest.json")
+        managed = [*self.spec.managed_files(), "manifest.json"]
         for name in managed:
             expected, actual = stage / name, final / name
             if any(part.is_symlink() for part in (actual, *actual.parents)):
@@ -269,38 +231,13 @@ class ConfigSynchronizer:
         self, stage: Path, final: Path, bundle: Bundle, packages: list[tuple[dict, bytes]], shared: Path | None
     ) -> None:
         (stage / "workspace").mkdir(mode=0o700)
-        prompt_dir = stage / "workspace" if self.settings.engine == "openclaw" else stage
         if bundle.prompt is not None:
-            write_private(prompt_dir / "SOUL.md", bundle.prompt)
-        skills_dir = stage / "workspace" / "skills" if self.settings.engine == "openclaw" else stage / "skills"
+            write_private(self.spec.prompt_path(stage), bundle.prompt)
+        skills_dir = self.spec.skills_dir(stage)
         for skill, data in packages:
             name = skill.get("skill_code", "")
             if not NAME.fullmatch(name) or (skills_dir / name).exists():
                 raise PlatformError("invalid or duplicate Skill code")
             unpack_skill(data, skills_dir / name, self.settings.max_download_bytes)
-        config = json.loads(json.dumps(self.settings.native_config))
-        servers = render_mcp(bundle.mcp_servers, self.settings.engine)
-        if self.settings.engine == "openclaw":
-            agents_cfg = config.get("agents") if isinstance(config.get("agents"), dict) else {}
-            config["agents"] = agents_cfg
-            defaults = agents_cfg.get("defaults") if isinstance(agents_cfg.get("defaults"), dict) else {}
-            agents_cfg["defaults"] = defaults
-            defaults["workspace"] = str(final / "workspace")
-            defaults["skipBootstrap"] = True
-            if shared is not None:
-                defaults["workspace"] = str(shared)
-            if bundle.model_code:
-                name = self.settings.openclaw_model_provider
-                models_cfg = config.get("models") if isinstance(config.get("models"), dict) else {}
-                providers_cfg = models_cfg.get("providers") if isinstance(models_cfg.get("providers"), dict) else {}
-                provider = providers_cfg.get(name)
-                if not isinstance(provider, dict) or not provider.get("baseUrl"):
-                    raise PlatformError("configure a trusted OpenClaw model provider first")
-                provider.setdefault("headers", {})["X-Model-Name"] = bundle.model_code
-                provider["models"] = [{"id": bundle.model_code, "name": bundle.model_code}]
-                defaults["model"] = f"{name}/{bundle.model_code}"
-            config.setdefault("mcp", {})["servers"] = servers
-            write_private(stage / "openclaw.json", json.dumps(config, ensure_ascii=False, indent=2))
-        else:
-            config["mcp_servers"] = servers
-            write_private(stage / "config.yaml", yaml.safe_dump(config, allow_unicode=True, sort_keys=False))
+        servers = self.spec.render_mcp(bundle.mcp_servers)
+        self.spec.render_config(stage, final, self.settings, bundle, servers, shared)

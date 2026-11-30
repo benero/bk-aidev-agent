@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -71,3 +72,11 @@ class Bundle(BaseModel):
     prompt: str | None = None
     mcp_servers: dict[str, dict[str, Any]] = Field(default_factory=dict, repr=False)
     skills: list[dict[str, Any]] = Field(default_factory=list, repr=False)
+
+
+def load_settings(path: Path) -> Settings:
+    """从本地 JSON 配置文件加载 Settings，并从环境变量注入平台凭据。"""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["access_token"] = os.environ["AIDEV_ACCESS_TOKEN"]
+    data["app_secret"] = os.environ.get("AIDEV_APP_SECRET", "")
+    return Settings.model_validate(data)

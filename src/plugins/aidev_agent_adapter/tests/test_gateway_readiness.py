@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from aidev_agent_adapter.services.openclaw import (
+from aidev_agent_adapter.runtimes.openclaw.runner import (
     DEFAULT_MAX_CONCURRENT_TURNS,
     GATEWAY_PORT,
     configure_gateway,
