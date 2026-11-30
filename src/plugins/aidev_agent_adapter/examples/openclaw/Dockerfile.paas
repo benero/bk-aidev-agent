@@ -9,6 +9,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && tar xzf node-v24.22.3-linux-x64.tar.gz --strip-components=1 -C /usr/local \
     && npm install --prefix /app/runtime --no-audit --no-fund openclaw@2026.11.6 \
     && npm install --prefix /app/otel --no-audit --no-fund @openclaw/diagnostics-otel@2026.11.6 \
+    && find /app/runtime/node_modules /app/otel/node_modules -type f \( -name '*.js.map' -o -name '*.mjs.map' -o -name '*.cjs.map' -o -name '*.d.ts.map' \) -delete \
+    && hardlink --ignore-time --include '\.d\.ts$' /app/runtime/node_modules /app/otel/node_modules \
     && npm cache clean --force && rm -f node-v24.22.3-linux-x64.tar.gz node-sums \
     && rm -rf /var/lib/apt/lists/*
 
