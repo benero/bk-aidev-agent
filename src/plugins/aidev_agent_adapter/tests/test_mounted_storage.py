@@ -1,7 +1,11 @@
 import json
+import os
+import shutil
+import subprocess
 
 import pytest
 from aidev_agent_adapter.runtimes.openclaw import spec as openclaw_spec
+from aidev_agent_adapter.runtimes.openclaw.runner import configure_gateway
 from aidev_agent_adapter.runtimes.openclaw.spec import OpenClawSpec
 from aidev_agent_adapter.services import adapter as adapter_module
 from aidev_agent_adapter.services import config_sync
@@ -107,3 +111,48 @@ async def test_artifact_directories_separate_sessions(adapter, tmp_path, monkeyp
     (tmp_path / "linked").symlink_to(first)
     with pytest.raises(ValueError):
         adapter.session_directory("linked")
+
+
+@pytest.mark.skipif(shutil.which("openclaw") is None, reason="requires OpenClaw CLI from the sandbox image")
+@pytest.mark.parametrize("channel_profile", [False, True], ids=["minimal", "channel"])
+async def test_generated_gateway_config_passes_openclaw_cli(
+    settings, platform, api_data, sandbox_layout, channel_profile
+):
+    platform.preview_config = api_data["agent"]
+    if channel_profile:
+        settings.native_config = {
+            "logging": {"redactSensitive": "tools", "level": "info"},
+            "plugins": {"allow": ["openai"]},
+            "models": {
+                "providers": {
+                    "bkaidev": {
+                        "api": "openai-completions",
+                        "baseUrl": "https://models.example/v1",
+                        "apiKey": "${OPENCLAW_MODEL_KEY}",
+                        "headers": {"X-Bkapi-Authorization": "${OPENCLAW_APP_AUTH}", "X-Bk-Tenant-Id": "tenant"},
+                    }
+                }
+            },
+        }
+        settings.openclaw_model_provider = "bkaidev"
+        api_data["agent"]["prompt_setting"]["llm_code"] = "aidev-chat-auto"
+    configure_gateway(settings)
+    snapshot = await ConfigSynchronizer(settings, platform).sync()
+    await platform.close()
+    result = subprocess.run(
+        ["openclaw", "config", "validate", "--json"],
+        env={
+            "PATH": os.environ["PATH"],
+            "HOME": str(sandbox_layout.parent),
+            "OPENCLAW_MODEL_KEY": "example",
+            "OPENCLAW_APP_AUTH": "example",
+            **settings.engine_env,
+            **snapshot.environment,
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(result.stdout)["valid"] is True

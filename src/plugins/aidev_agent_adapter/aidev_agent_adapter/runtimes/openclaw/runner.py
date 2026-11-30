@@ -39,7 +39,7 @@ _SANDBOX_DEFAULT_ENV = {
 
 
 def configure_gateway(settings: Settings) -> None:
-    """收口沙箱内 OpenClaw 运行配置：仅回环 ACP 调用、关闭热重载/后台子系统、限制并发与超时并开启日志脱敏。"""
+    """收口沙箱内 OpenClaw 运行配置：仅回环 ACP 调用、关闭热重载/后台子系统、限制并发与超时。"""
     settings.native_config["gateway"] = {
         "mode": "local",
         "bind": "loopback",
@@ -63,10 +63,11 @@ def configure_gateway(settings: Settings) -> None:
     defaults.setdefault("timeoutSeconds", max(1, int(settings.prompt_timeout)))
 
     logging_cfg = settings.native_config.get("logging")
-    if not isinstance(logging_cfg, dict):
-        logging_cfg = {}
-        settings.native_config["logging"] = logging_cfg
-    logging_cfg.setdefault("redactSensitive", "tools")
+    # OpenClaw 2026.11.6 内建日志脱敏；旧配置中的该键会导致 Gateway 拒绝启动。
+    if isinstance(logging_cfg, dict):
+        logging_cfg.pop("redactSensitive", None)
+    elif "logging" in settings.native_config:
+        settings.native_config.pop("logging")
 
     settings.engine_env["OPENCLAW_SKIP_CHANNELS"] = "1"
     for key, value in _SANDBOX_DEFAULT_ENV.items():

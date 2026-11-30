@@ -96,7 +96,7 @@ def test_configure_gateway_disables_runtime_hot_reload_and_hardens_defaults():
         "timeoutSeconds": 300,
     }
     assert DEFAULT_MAX_CONCURRENT_TURNS == 10
-    assert settings.native_config["logging"] == {"redactSensitive": "tools"}
+    assert "logging" not in settings.native_config
     assert settings.engine_env == {
         "OPENCLAW_SKIP_CHANNELS": "1",
         "OPENCLAW_SKIP_CRON": "1",
@@ -112,7 +112,7 @@ def test_configure_gateway_preserves_explicit_optional_overrides():
         engine_env={"OPENCLAW_SKIP_BROWSER_CONTROL_SERVER": "0"},
         native_config={
             "agents": {"defaults": {"maxConcurrent": 6, "timeoutSeconds": 600, "skipBootstrap": False}},
-            "logging": {"redactSensitive": "all"},
+            "logging": {"redactSensitive": "all", "level": "info"},
         },
     )
     configure_gateway(settings)
@@ -121,6 +121,6 @@ def test_configure_gateway_preserves_explicit_optional_overrides():
         "maxConcurrent": 6,
         "timeoutSeconds": 600,
     }
-    assert settings.native_config["logging"] == {"redactSensitive": "all"}
+    assert settings.native_config["logging"] == {"level": "info"}
     assert settings.engine_env["OPENCLAW_SKIP_BROWSER_CONTROL_SERVER"] == "0"
     assert settings.engine_env["OPENCLAW_SKIP_CHANNELS"] == "1"
