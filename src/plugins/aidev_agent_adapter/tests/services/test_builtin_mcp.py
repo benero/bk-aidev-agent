@@ -1,0 +1,183 @@
+import json
+
+import httpx
+import pytest
+from aidev_agent_adapter.enums import EngineType
+from aidev_agent_adapter.exceptions import PlatformError
+from aidev_agent_adapter.runtimes.hermes.home import prepare_runtime_home
+from aidev_agent_adapter.runtimes.openclaw.runner import _rewrite_openclaw_mcp_urls
+from aidev_agent_adapter.runtimes.opencode.acp import _materialize_runtime_config
+from aidev_agent_adapter.runtimes.pi.adapter import materialize_pi_home
+from aidev_agent_adapter.services.builtin_mcp import BUILTIN_NAME
+from aidev_agent_adapter.services.config_sync import ConfigSynchronizer
+from aidev_agent_adapter.services.proxies.mcp_proxy import runtime_mcp_config
+from aidev_agent_adapter.services.tool_runtime import BuiltinRoute, ToolRuntime, _direct_parameters
+
+
+def definition(name="lookup", credential="null"):
+    return {
+        "name": name,
+        "description": "search",
+        "inputSchema": {"type": "object", "properties": {"query__ip": {"type": "string"}}, "required": ["query__ip"]},
+        "revision": "revision",
+        "credential_type": credential,
+    }
+
+
+@pytest.mark.parametrize("engine", list(EngineType))
+async def test_engine_profile(settings, platform, api_data, engine):
+    settings.engine = engine
+    api_data["agent"].update(runtime_mcp=True, config_generation=17)
+    snapshot = await ConfigSynchronizer(settings, platform).sync()
+    assert snapshot.mcp_routes[BUILTIN_NAME].generation == 17
+    assert "docs" in snapshot.mcp_routes
+    async with runtime_mcp_config(snapshot.mcp_routes, "test") as urls:
+        if engine == EngineType.OPENCLAW:
+            _rewrite_openclaw_mcp_urls(snapshot, urls)
+            path = snapshot.path / "openclaw.json"
+        elif engine == EngineType.HERMES:
+            path = prepare_runtime_home(settings.root, snapshot.path, urls, staging_root=settings.root) / "config.yaml"
+        elif engine == EngineType.OPENCODE:
+            (settings.root / "runtime").mkdir()
+            path = _materialize_runtime_config(settings.root / "runtime", snapshot.path, urls)
+        else:
+            path = materialize_pi_home(settings.root, snapshot.path, urls) / "mcp.json"
+        profile = path.read_text()
+        assert all(url in profile for url in urls.values())
+        assert "aidev-runtime.invalid" not in profile
+        assert settings.access_token.get_secret_value() not in profile
+
+
+async def test_legacy_and_invalid_manifest(settings, platform, api_data):
+    snapshot = await ConfigSynchronizer(settings, platform).sync()
+    assert BUILTIN_NAME not in snapshot.mcp_routes
+    api_data["agent"]["runtime_mcp"] = True
+    with pytest.raises(PlatformError):
+        await platform.fetch_agent_info()
+    api_data["agent"]["config_generation"] = 2
+    api_data["agent"]["mcps"][0]["mcp_code"] = BUILTIN_NAME
+    with pytest.raises(PlatformError):
+        await ConfigSynchronizer(settings, platform).sync()
+
+
+async def test_mcp_session(settings, monkeypatch):
+    async def request(self, token, action, **params):
+        if action == "list":
+            return {"tools": [definition()], "knowledge": True}
+        if action == "knowledge":
+            return {"result": {"passages": [params["arguments"]["query"]]}}
+        raise PlatformError("private upstream diagnostics")
+
+    monkeypatch.setattr(ToolRuntime, "_request", request)
+    routes = {BUILTIN_NAME: BuiltinRoute(settings, 1)}
+    async with runtime_mcp_config(routes, "test") as urls, httpx.AsyncClient(trust_env=False) as client:
+        url = urls[BUILTIN_NAME]
+
+        async def rpc(method, **params):
+            response = await client.post(url, json={"jsonrpc": "2.0", "id": 0, "method": method, "params": params})
+            return response.json()["result"]
+
+        assert "tools" in (await rpc("initialize", protocolVersion="2025-03-26"))["capabilities"]
+        assert (await client.get(url)).status_code == 405
+        assert (await client.post(url, json={}, headers={"Origin": "https://other.example"})).status_code == 403
+        tools = (await rpc("tools/list"))["tools"]
+        assert [tool["name"] for tool in tools] == ["lookup", "knowledge_retrieval"]
+        assert "revision" not in str(tools) and "credential_type" not in str(tools)
+        result = await rpc("tools/call", name="knowledge_retrieval", arguments={"query": "question"})
+        assert json.loads(result["content"][0]["text"]) == {"passages": ["question"]}
+        denied = await rpc("tools/call", name="lookup", arguments={"query__ip": "demo"})
+        assert denied["isError"] and "private" not in str(denied)
+
+
+@pytest.mark.parametrize("credential", ["custom", "null", "blueapps"])
+async def test_dispatch_and_token_rotation(settings, monkeypatch, credential):
+    requests = []
+
+    async def send(self, request, **kwargs):
+        requests.append(request)
+        if request.url.host == "gateway.example":
+            return httpx.Response(200, text="done", request=request)
+        body = json.loads(request.content)
+        assert request.url.path == "/openapi/aidev/agents/v1/runtime/tools/" and not request.url.query
+        assert body["version"] == settings.version and body["generation"] == 12 and body["call_id"]
+        data = {
+            "list": {"tools": [definition(credential=credential)]},
+            "authorize": {"target": {"url": "https://gateway.example/query", "method": "GET"}},
+            "invoke": {"result": "done"},
+        }[body["action"]]
+        return httpx.Response(200, json={"result": True, "data": data}, request=request)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    token = "initial"
+    runtime = ToolRuntime(BuiltinRoute(settings, 12), lambda: token)
+    await runtime.discover()
+    token = "rotated"
+    args = {"query__ip": "demo"}
+    assert await runtime.call("lookup", args) == "done"
+    assert "initial" in requests[0].headers["X-Bkapi-Authorization"]
+    assert all("rotated" in r.headers["X-Bkapi-Authorization"] for r in requests[1:])
+    body = json.loads(requests[1].content)
+    if credential == "blueapps":
+        assert body["action"] == "authorize" and "arguments" not in body
+        assert str(requests[2].url) == "https://gateway.example/query?ip=demo"
+        assert json.loads(requests[2].headers["X-Bkapi-Authorization"]) == {"access_token": token}
+    else:
+        assert len(requests) == 2 and body["action"] == "invoke" and body["arguments"] == args
+
+
+async def test_no_redirect_or_token_echo(settings, monkeypatch):
+    async def request(self, token, action, **payload):
+        if action == "list":
+            return {"tools": [definition(credential="blueapps")]}
+        return {"target": {"url": "https://gateway.example/query", "method": "GET"}}
+
+    async def send(self, request, **kwargs):
+        assert request.url.host == "gateway.example"
+        return httpx.Response(
+            status, headers={"location": "https://other.example"}, text="echoed-token", request=request
+        )
+
+    monkeypatch.setattr(ToolRuntime, "_request", request)
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    runtime = ToolRuntime(BuiltinRoute(settings, 3), lambda: "echoed-token")
+    status = 302
+    with pytest.raises(httpx.HTTPStatusError):
+        await runtime.call("lookup", {"query__ip": "test"})
+    status = 200
+    with pytest.raises(PlatformError):
+        await runtime.call("lookup", {"query__ip": "test"})
+
+
+async def test_large_catalog(settings, monkeypatch):
+    async def request(self, token, action, **payload):
+        if action == "list":
+            return {"tools": [definition(f"tool_{i}") for i in range(21)]}
+        assert action == "invoke" and payload["code"] == "tool_20"
+        return {"result": "ok"}
+
+    monkeypatch.setattr(ToolRuntime, "_request", request)
+    runtime = ToolRuntime(BuiltinRoute(settings, 3), None)
+    assert [t["name"] for t in await runtime.discover()] == ["tool_search", "tool_describe", "tool_call"]
+    assert (await runtime.call("tool_search", {"query": "20"}))[0]["name"] == "tool_20"
+    assert "inputSchema" in await runtime.call("tool_describe", {"tool_name": "tool_20"})
+    args = {"tool_name": "tool_20", "arguments": {"query__ip": "demo"}}
+    assert await runtime.call("tool_call", args) == "ok"
+    with pytest.raises(ValueError):
+        await runtime.call("tool_20", args["arguments"])
+    with pytest.raises(ValueError):
+        await runtime.call("tool_call", {**args, "arguments": {"header__token": "unsafe"}})
+
+
+@pytest.mark.parametrize("segment", ["..", "a/b", "%2f", "?q=1", 123])
+def test_direct_path_policy(segment):
+    schema = {"properties": {"path__id": {"type": "string"}, "body__enabled": {"type": "boolean", "default": False}}}
+    target = {"method": "POST", "url": "https://gateway.example/v1/{id}"}
+    with pytest.raises(ValueError):
+        _direct_parameters(target, schema, {"path__id": segment})
+    assert _direct_parameters(target, schema, {"path__id": "a b"}) == (
+        "POST",
+        "https://gateway.example/v1/a%20b",
+        {"json": {"enabled": False}},
+    )
+    with pytest.raises(PlatformError):
+        _direct_parameters({**target, "url": "https://localhost/admin"}, schema, {})

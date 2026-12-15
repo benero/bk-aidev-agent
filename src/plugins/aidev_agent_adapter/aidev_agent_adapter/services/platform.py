@@ -219,7 +219,11 @@ class PlatformConfigService:
             fallback_model = self._fallback(model_data, model_code)
             options = GenerationOptions.model_validate(model_data)
         self.trace_target = parse_platform_trace_target(data.get("otel_info"))
+        generation = data.get("config_generation") if data.get("runtime_mcp") is True else None
+        if data.get("runtime_mcp") is True and (type(generation) is not int or generation < 1):
+            raise PlatformError("runtime MCP requires a valid config generation")
         return Bundle(
+            runtime_generation=generation,
             model_code=model_code,
             fallback_model=fallback_model,
             generation_options=options,

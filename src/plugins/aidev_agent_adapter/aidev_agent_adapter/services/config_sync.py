@@ -18,6 +18,7 @@ from typing import Any
 import yaml
 from opentelemetry import trace
 
+from .builtin_mcp import BUILTIN_NAME, BuiltinRoute
 from .platform import PlatformConfigService
 from ..enums import EngineType
 from ..exceptions import PlatformError
@@ -367,6 +368,8 @@ class ConfigSynchronizer:
             identity["resource_revision"] = shared.name
         if bundle.model_code:
             identity["model"] = [self.settings.openclaw_model_provider, bundle.model_code]
+        if bundle.runtime_generation is not None:
+            identity["runtime_generation"] = bundle.runtime_generation
         if options := bundle.generation_options.model_dump(exclude_none=True):
             identity["generation_options"] = options
         if bundle.fallback_model:
@@ -408,6 +411,8 @@ class ConfigSynchronizer:
                     for name, server in bundle.mcp_servers.items()
                     if server.get("headers") or server.get("selected_tools") is not None
                 }
+            if bundle.runtime_generation is not None:
+                routes[BUILTIN_NAME] = BuiltinRoute(self.settings, bundle.runtime_generation)
             expected_prompt = (bundle.prompt or "").strip() or None
             if self.direct_layout:
                 self._install_agent_files(stage)
@@ -626,7 +631,13 @@ class ConfigSynchronizer:
             if not NAME.fullmatch(name) or (skills_dir / name).exists():
                 raise PlatformError("invalid or duplicate Skill code")
             unpack_skill(data, skills_dir / name, self.settings.max_download_bytes)
-        servers = self.spec.render_mcp(bundle.mcp_servers)
+        definitions = dict(bundle.mcp_servers)
+        if bundle.runtime_generation is not None:
+            if BUILTIN_NAME in definitions:
+                raise PlatformError("reserved runtime MCP name already in use")
+            # 启动引擎时与其他代理路由一起换成随机回环 URL，快照不保存可访问的端点。
+            definitions[BUILTIN_NAME] = {"url": "https://aidev-runtime.invalid/mcp"}
+        servers = self.spec.render_mcp(definitions)
         self.spec.render_config(stage, final, self.settings, bundle, servers, shared)
 
     @classmethod
