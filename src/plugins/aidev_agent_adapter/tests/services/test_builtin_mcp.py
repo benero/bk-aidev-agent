@@ -1,9 +1,12 @@
+import asyncio
 import json
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from aidev_agent_adapter.enums import EngineType
 from aidev_agent_adapter.exceptions import PlatformError
+from aidev_agent_adapter.runtimes.hermes import builtin_plugin
 from aidev_agent_adapter.runtimes.hermes.home import prepare_runtime_home
 from aidev_agent_adapter.runtimes.openclaw.runner import _rewrite_openclaw_mcp_urls
 from aidev_agent_adapter.runtimes.opencode.acp import _materialize_runtime_config
@@ -181,3 +184,24 @@ def test_direct_path_policy(segment):
     )
     with pytest.raises(PlatformError):
         _direct_parameters({**target, "url": "https://localhost/admin"}, schema, {})
+
+
+async def test_hermes_plugin_uses_real_mcp_loopback(settings, monkeypatch):
+    async def request(self, token, action, **params):
+        if action == "list":
+            return {"tools": [definition()], "knowledge": True}
+        assert action == "knowledge" and params["arguments"] == {"query": "probe"}
+        return {"result": {"matched": True}}
+
+    monkeypatch.setattr(ToolRuntime, "_request", request)
+    tools = {}
+    ctx = SimpleNamespace(register_tool=lambda **kw: tools.update({kw["name"]: kw}))
+    async with runtime_mcp_config({BUILTIN_NAME: BuiltinRoute(settings, 1)}, lambda: "test") as urls:
+        monkeypatch.setenv(builtin_plugin.ENDPOINT_ENV, urls[BUILTIN_NAME])
+        await asyncio.to_thread(builtin_plugin.register, ctx)
+        assert set(tools) == {"lookup", "knowledge_retrieval"}
+        result = await asyncio.to_thread(tools["knowledge_retrieval"]["handler"], {"query": "probe"})
+        assert json.loads(result) == {"matched": True}
+        monkeypatch.setenv(builtin_plugin.ENDPOINT_ENV, "https://example.com")
+        with pytest.raises(ValueError):
+            await asyncio.to_thread(builtin_plugin.register, ctx)

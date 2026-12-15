@@ -33,6 +33,7 @@ from ..assets import runtime_files
 from ...packages.isolation import wrap_engine_command
 from ...packages.storage import PROJECT_WORKSPACE, atomic_write_private, engine_writable_directory
 from ...protocols.models import Settings
+from ...services.builtin_mcp import BUILTIN_NAME, BuiltinRoute
 from ...services.config_sync import Snapshot
 from ...services.journal import Journal
 from ...services.proxies import runtime_mcp_config
@@ -369,6 +370,9 @@ class PiAdapter:
                 "XDG_CACHE_HOME": str(cache_dir),
                 "PI_CODING_AGENT_DIR": str(pi_home),
             }
+            environment.pop("AIDEV_PI_BUILTIN_MCP", None)
+            if isinstance((mcp_routes or {}).get(BUILTIN_NAME), BuiltinRoute):
+                environment["AIDEV_PI_BUILTIN_MCP"] = mcp_urls[BUILTIN_NAME]
             cwd = self.working_directory
             cwd.mkdir(parents=True, exist_ok=True)
             if not self.settings.mounted_storage:
