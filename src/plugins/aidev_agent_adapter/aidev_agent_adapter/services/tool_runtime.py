@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from urllib.parse import quote, urlsplit
@@ -11,6 +12,7 @@ from uuid import uuid4
 import httpx
 from pydantic import SecretStr
 
+from .references import References, ReferenceTurns
 from ..api.base import AsyncBaseClient, Operation, origin
 from ..exceptions import PlatformError
 from ..protocols.models import Settings
@@ -37,6 +39,7 @@ _TYPES = {
 class BuiltinRoute:
     settings: Settings = field(repr=False)
     generation: int
+    references: ReferenceTurns | None = field(default=None, repr=False, compare=False)
 
 
 def _descriptor(name, description, **properties):
@@ -158,7 +161,12 @@ class ToolRuntime:
         else:
             tools = [_project(name, tool) for name, tool in catalog.items()]
         if self.knowledge:
-            tools.append(_descriptor(_KNOWLEDGE, "检索当前智能体绑定的知识库，返回片段与来源", query="string"))
+            fields = {"query": "string"}
+            description = "检索当前智能体绑定的知识库，返回片段与引用文档"
+            if self.route.references:
+                fields["reference_key"] = "string"
+                description += "。reference_key 必须原样使用当前轮指定的值，回答时用 [n] 标注对应来源。"
+            tools.append(_descriptor(_KNOWLEDGE, description, **fields))
         return tools
 
     async def call(self, name, arguments):
@@ -167,10 +175,15 @@ class ToolRuntime:
         catalog = self.catalog
         token = self.token()
         if self.knowledge and name == _KNOWLEDGE:
-            if set(arguments) != {"query"} or not isinstance(arguments["query"], str) or not arguments["query"].strip():
+            params = dict(arguments)
+            turns = self.route.references
+            refs = turns.resolve(params.pop("reference_key", None)) if turns else References()
+            if set(params) != {"query"} or not isinstance(params["query"], str) or not params["query"].strip():
                 raise ValueError("invalid query")
-            data = await self._request(token, "knowledge", arguments=arguments)
-            return data["result"]
+            started = time.monotonic()
+            with refs.retrieval():
+                data = await self._request(token, "knowledge", arguments=params)
+                return refs.result(data["result"], started)
         if len(catalog) > _DIRECT_LIMIT:
             if name == _SEARCH and set(arguments) == {"query"} and isinstance(arguments["query"], str):
                 term = arguments["query"].casefold()

@@ -33,7 +33,7 @@ from ..assets import runtime_files
 from ...packages.isolation import wrap_engine_command
 from ...packages.storage import PROJECT_WORKSPACE, atomic_write_private, engine_writable_directory
 from ...protocols.models import Settings
-from ...services.builtin_mcp import BUILTIN_NAME, BuiltinRoute
+from ...services.builtin_mcp import BUILTIN_NAME, BuiltinRoute, knowledge_prompt
 from ...services.config_sync import Snapshot
 from ...services.journal import Journal
 from ...services.proxies import runtime_mcp_config
@@ -638,7 +638,10 @@ class PiAdapter:
             async with self._turn_lock:
                 queue_span.end()
                 queue_ended = True
-                with tracer.start_as_current_span("agent.run", attributes=span_attrs):
+                with (
+                    tracer.start_as_current_span("agent.run", attributes=span_attrs),
+                    knowledge_prompt(self.snapshot, self.journal, run_id, prompt) as turn_prompt,
+                ):
                     await self._ensure_connected()
                     await self._select_session(run_id, thread_id, require_existing=require_existing)
                     dispatched = True
@@ -648,7 +651,7 @@ class PiAdapter:
                     self._active_done = done
                     self._active_run_id = run_id
                     try:
-                        resp = await self._send_command("prompt", message=prompt)
+                        resp = await self._send_command("prompt", message=turn_prompt)
                         if not resp.get("success", False):
                             outcome = "error"
                             translator.finish(

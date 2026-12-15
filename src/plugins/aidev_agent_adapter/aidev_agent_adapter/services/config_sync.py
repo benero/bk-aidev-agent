@@ -20,6 +20,7 @@ from opentelemetry import trace
 
 from .builtin_mcp import BUILTIN_NAME, BuiltinRoute
 from .platform import PlatformConfigService
+from .references import ReferenceTurns
 from ..enums import EngineType
 from ..exceptions import PlatformError
 from ..packages.isolation import engine_identity, reclaim_adapter_directory
@@ -370,6 +371,7 @@ class ConfigSynchronizer:
             identity["model"] = [self.settings.openclaw_model_provider, bundle.model_code]
         if bundle.runtime_generation is not None:
             identity["runtime_generation"] = bundle.runtime_generation
+            identity["runtime_knowledge"] = bundle.runtime_knowledge
         if options := bundle.generation_options.model_dump(exclude_none=True):
             identity["generation_options"] = options
         if bundle.fallback_model:
@@ -412,7 +414,9 @@ class ConfigSynchronizer:
                     if server.get("headers") or server.get("selected_tools") is not None
                 }
             if bundle.runtime_generation is not None:
-                routes[BUILTIN_NAME] = BuiltinRoute(self.settings, bundle.runtime_generation)
+                routes[BUILTIN_NAME] = BuiltinRoute(
+                    self.settings, bundle.runtime_generation, ReferenceTurns() if bundle.runtime_knowledge else None
+                )
             expected_prompt = (bundle.prompt or "").strip() or None
             if self.direct_layout:
                 self._install_agent_files(stage)

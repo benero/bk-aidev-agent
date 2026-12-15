@@ -1,6 +1,7 @@
 """沙箱回环上的无状态 Streamable HTTP MCP，仅提供工具能力。"""
 
 import json
+from contextlib import contextmanager
 
 import httpx
 from aiohttp import web
@@ -10,6 +11,21 @@ from ..exceptions import PlatformError
 
 BUILTIN_NAME = "aidev_runtime"
 _VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+
+
+@contextmanager
+def knowledge_prompt(snapshot, journal, run_id: str, prompt: str):
+    route = (getattr(snapshot, "mcp_routes", None) or {}).get(BUILTIN_NAME)
+    if not isinstance(route, BuiltinRoute) or not route.references:
+        yield prompt
+        return
+
+    # 引擎共享的回环 HTTP 连接不会继承 ACP 的 ContextVar。只传一次性关联码，不暴露会话 ID。
+    with route.references.bind(lambda event: journal.append(run_id, event)) as key:
+        yield (
+            f'[本轮若使用 knowledge_retrieval，每次调用均传 reference_key="{key}"。'
+            "不要向用户展示关联码。使用检索内容时，在对应事实后按引用编号标注 [n]。]\n\n" + prompt
+        )
 
 
 def _reply(request_id, result=None, *, error=None):

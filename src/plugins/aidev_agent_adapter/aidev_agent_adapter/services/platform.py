@@ -224,6 +224,7 @@ class PlatformConfigService:
             raise PlatformError("runtime MCP requires a valid config generation")
         return Bundle(
             runtime_generation=generation,
+            runtime_knowledge=generation is not None and bool((data.get("knowledgebases") or {}).get("items")),
             model_code=model_code,
             fallback_model=fallback_model,
             generation_options=options,
