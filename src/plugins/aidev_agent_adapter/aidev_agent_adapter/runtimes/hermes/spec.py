@@ -8,6 +8,7 @@ from typing import Any
 import yaml
 
 from .builtin_plugin import PLUGIN_NAME as BUILTIN_PLUGIN
+from .builtin_plugin import TOOLSET
 from .otel_plugin import PLUGIN_NAME
 from ..base import RuntimeSpec, validate_mcp_server
 from ...enums import EngineType
@@ -96,8 +97,11 @@ class HermesSpec(RuntimeSpec):
                 write_private(plugin_root / "__init__.py", _PLUGIN_SOURCE)
                 write_private(plugin_root / "plugin.yaml", yaml.safe_dump(_PLUGIN_MANIFEST))
                 if bundle.runtime_generation is not None:
-                    # 仅由专用插件注册内置工具，避免完整镜像的原生 MCP 重复发现。
-                    config["mcp_servers"][BUILTIN_NAME]["enabled"] = False
+                    # Hermes 把与 MCP server 同名的工具集当作 server 解析。只注册插件入口，
+                    # 显式选择工具集，避免 Gateway 在插件发现前为 ACP 会话冻结工具列表。
+                    config["mcp_servers"].pop(BUILTIN_NAME)
+                    platforms = config.setdefault("platform_toolsets", {})
+                    platforms.setdefault("acp", ["hermes-acp", TOOLSET])
                     if BUILTIN_PLUGIN not in enabled:
                         enabled.append(BUILTIN_PLUGIN)
                     root = stage / "plugins" / BUILTIN_PLUGIN

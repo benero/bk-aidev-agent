@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+import yaml
 from aidev_agent_adapter.enums import EngineType
 from aidev_agent_adapter.exceptions import PlatformError
 from aidev_agent_adapter.runtimes.hermes import builtin_plugin
@@ -46,7 +47,15 @@ async def test_engine_profile(settings, platform, api_data, engine):
         else:
             path = materialize_pi_home(settings.root, snapshot.path, urls) / "mcp.json"
         profile = path.read_text()
-        assert all(url in profile for url in urls.values())
+        if engine == EngineType.HERMES:
+            config = yaml.safe_load(profile)
+            assert config["platform_toolsets"]["acp"] == ["hermes-acp", builtin_plugin.TOOLSET]
+            assert BUILTIN_NAME not in config["mcp_servers"]
+            assert builtin_plugin.PLUGIN_NAME in config["plugins"]["enabled"]
+            assert urls[BUILTIN_NAME] not in profile
+            assert config["mcp_servers"]["docs"]["url"] == urls["docs"]
+        else:
+            assert all(url in profile for url in urls.values())
         assert "aidev-runtime.invalid" not in profile
         assert settings.access_token.get_secret_value() not in profile
 

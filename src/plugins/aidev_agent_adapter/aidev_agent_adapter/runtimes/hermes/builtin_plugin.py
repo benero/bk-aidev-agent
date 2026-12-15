@@ -8,6 +8,7 @@ from http.client import HTTPConnection
 from uuid import uuid4
 
 PLUGIN_NAME = "aidev-runtime"
+TOOLSET = "aidev_tools"
 ENDPOINT_ENV = "AIDEV_HERMES_BUILTIN_MCP"
 
 
@@ -60,7 +61,7 @@ def register(ctx):
         name = tool["name"]
         ctx.register_tool(
             name=name,
-            toolset="aidev_runtime",
+            toolset=TOOLSET,
             schema={"name": name, "description": tool["description"], "parameters": tool["inputSchema"]},
             description=tool["description"],
             handler=partial(_call, endpoint, name),
