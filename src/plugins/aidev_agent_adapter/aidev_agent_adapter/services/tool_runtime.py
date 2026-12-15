@@ -18,6 +18,8 @@ from ..exceptions import PlatformError
 from ..protocols.models import Settings
 
 _RUNTIME = Operation("POST", "/openapi/aidev/agents/v1/runtime/tools/")
+_PROXY = Operation("POST", "/bkaidev/scene/tool_proxy/tool_proxy/runtime/tools/")
+_QUERY = Operation("POST", "/openapi/aidev/resource/v1/knowledgebase/query/")
 _DIRECT_LIMIT = 20
 _MAX_BYTES = 1024 * 1024
 _KNOWLEDGE = "knowledge_retrieval"
@@ -40,6 +42,8 @@ class BuiltinRoute:
     settings: Settings = field(repr=False)
     generation: int
     references: ReferenceTurns | None = field(default=None, repr=False, compare=False)
+    knowledge: dict = field(default_factory=dict, repr=False)
+    has_tools: bool = True
 
 
 def _descriptor(name, description, **properties):
@@ -118,6 +122,31 @@ async def _direct(target, schema, arguments, tenant_id, token):
         return text
 
 
+def knowledge_result(response: dict, options: dict) -> dict:
+    passages = (response.get("knowledge_content") or []) + (response.get("knowledge_qa_content") or [])
+    sources = []
+    for reference in response.get("reference_documents") or []:
+        if not isinstance(reference, dict):
+            continue
+        metadata = reference.get("metadata") or reference
+        if isinstance(metadata, dict):
+            sources.append(
+                {
+                    key: metadata[key]
+                    for key in ("title", "display_name", "file_name", "path", "preview_path", "document_uid")
+                    if metadata.get(key)
+                }
+            )
+    return {
+        "matched": bool(passages),
+        "passages": passages,
+        "sources": sources,
+        "rejection_message": ""
+        if passages or options.get("is_response_when_no_knowledgebase_match")
+        else options.get("rejection_message", ""),
+    }
+
+
 class ToolRuntime:
     def __init__(self, route: BuiltinRoute, token_provider: Callable[[], str] | None):
         self.route = route
@@ -129,8 +158,14 @@ class ToolRuntime:
         settings = self.route.settings
         client = AsyncBaseClient(settings.model_copy(update={"access_token": SecretStr(token)}))
         try:
+            if action == "knowledge":
+                options = self.route.knowledge
+                if not options.get("knowledge_base_id"):
+                    raise PlatformError("no bound knowledge base")
+                data = await client.request(_QUERY, {**options, "query": payload["arguments"]["query"]})
+                return {"result": knowledge_result(data, options)}
             return await client.request(
-                _RUNTIME,
+                _RUNTIME if action == "authorize" else _PROXY,
                 {
                     "action": action,
                     "version": settings.version,
@@ -143,7 +178,7 @@ class ToolRuntime:
             await client.close()
 
     async def discover(self):
-        data = await self._request(self.token(), "list")
+        data = await self._request(self.token(), "list") if self.route.has_tools else {"tools": []}
         catalog = {}
         for tool in data["tools"]:
             alias = _alias(tool["name"])
@@ -151,7 +186,7 @@ class ToolRuntime:
                 raise PlatformError("ambiguous tool")
             catalog[alias] = tool
         self.catalog = catalog
-        self.knowledge = data.get("knowledge") is True
+        self.knowledge = bool(self.route.knowledge.get("knowledge_base_id"))
         if len(catalog) > _DIRECT_LIMIT:
             tools = [
                 _descriptor(_SEARCH, "按名称或描述搜索可用工具，空字符串列出目录", query="string"),
@@ -178,7 +213,11 @@ class ToolRuntime:
             params = dict(arguments)
             turns = self.route.references
             refs = turns.resolve(params.pop("reference_key", None)) if turns else References()
-            if set(params) != {"query"} or not isinstance(params["query"], str) or not params["query"].strip():
+            if (
+                set(params) != {"query"}
+                or not isinstance(params["query"], str)
+                or not 0 < len(params["query"].strip()) <= 4096
+            ):
                 raise ValueError("invalid query")
             started = time.monotonic()
             with refs.retrieval():

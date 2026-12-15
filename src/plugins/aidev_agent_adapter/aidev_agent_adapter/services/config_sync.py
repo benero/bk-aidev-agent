@@ -372,6 +372,7 @@ class ConfigSynchronizer:
         if bundle.runtime_generation is not None:
             identity["runtime_generation"] = bundle.runtime_generation
             identity["runtime_knowledge"] = bundle.runtime_knowledge
+            identity["runtime_tools"] = bundle.runtime_tools
         if options := bundle.generation_options.model_dump(exclude_none=True):
             identity["generation_options"] = options
         if bundle.fallback_model:
@@ -415,7 +416,11 @@ class ConfigSynchronizer:
                 }
             if bundle.runtime_generation is not None:
                 routes[BUILTIN_NAME] = BuiltinRoute(
-                    self.settings, bundle.runtime_generation, ReferenceTurns() if bundle.runtime_knowledge else None
+                    self.settings,
+                    bundle.runtime_generation,
+                    ReferenceTurns() if bundle.runtime_knowledge else None,
+                    knowledge=bundle.runtime_knowledge,
+                    has_tools=bundle.runtime_tools,
                 )
             expected_prompt = (bundle.prompt or "").strip() or None
             if self.direct_layout:

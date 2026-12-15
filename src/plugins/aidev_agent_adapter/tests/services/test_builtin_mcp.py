@@ -81,7 +81,7 @@ async def test_mcp_session(settings, monkeypatch):
         raise PlatformError("private upstream diagnostics")
 
     monkeypatch.setattr(ToolRuntime, "_request", request)
-    routes = {BUILTIN_NAME: BuiltinRoute(settings, 1)}
+    routes = {BUILTIN_NAME: BuiltinRoute(settings, 1, knowledge={"knowledge_base_id": [5]})}
     async with runtime_mcp_config(routes, "test") as urls, httpx.AsyncClient(trust_env=False) as client:
         url = urls[BUILTIN_NAME]
 
@@ -110,7 +110,12 @@ async def test_dispatch_and_token_rotation(settings, monkeypatch, credential):
         if request.url.host == "gateway.example":
             return httpx.Response(200, text="done", request=request)
         body = json.loads(request.content)
-        assert request.url.path == "/openapi/aidev/agents/v1/runtime/tools/" and not request.url.query
+        path = (
+            "/openapi/aidev/agents/v1/runtime/tools/"
+            if body["action"] == "authorize"
+            else "/bkaidev/scene/tool_proxy/tool_proxy/runtime/tools/"
+        )
+        assert request.url.path == path and not request.url.query
         assert body["version"] == settings.version and body["generation"] == 12 and body["call_id"]
         data = {
             "list": {"tools": [definition(credential=credential)]},
@@ -205,7 +210,9 @@ async def test_hermes_plugin_uses_real_mcp_loopback(settings, monkeypatch):
     monkeypatch.setattr(ToolRuntime, "_request", request)
     tools = {}
     ctx = SimpleNamespace(register_tool=lambda **kw: tools.update({kw["name"]: kw}))
-    async with runtime_mcp_config({BUILTIN_NAME: BuiltinRoute(settings, 1)}, lambda: "test") as urls:
+    async with runtime_mcp_config(
+        {BUILTIN_NAME: BuiltinRoute(settings, 1, knowledge={"knowledge_base_id": [5]})}, lambda: "test"
+    ) as urls:
         monkeypatch.setenv(builtin_plugin.ENDPOINT_ENV, urls[BUILTIN_NAME])
         await asyncio.to_thread(builtin_plugin.register, ctx)
         assert set(tools) == {"lookup", "knowledge_retrieval"}

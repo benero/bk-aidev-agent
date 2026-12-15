@@ -75,7 +75,9 @@ def test_cancelled_scope_never_emits_to_next_prompt():
 
 
 async def test_concurrent_mcp_reference_events_and_replay(settings, platform, api_data, monkeypatch):
-    api_data["agent"].update(runtime_mcp=True, config_generation=17, knowledgebases={"items": [{"code": "demo"}]})
+    api_data["agent"].update(
+        runtime_mcp=True, config_generation=17, knowledgebases={"items": [{"code": "demo", "id": 7}]}
+    )
     snapshot = await ConfigSynchronizer(settings, platform).sync()
     journal = Journal(settings.journal_path, settings.identity)
 
@@ -144,3 +146,68 @@ async def test_tool_only_keeps_prompt(settings, platform, api_data):
     snapshot = await ConfigSynchronizer(settings, platform).sync()
     with knowledge_prompt(snapshot, None, "id", "prompt") as text:
         assert text == "prompt"
+
+
+async def test_agent_knowledge_query_direct(settings, platform, api_data, monkeypatch):
+    api_data["agent"].update(
+        runtime_mcp=True,
+        config_generation=17,
+        resources=[{"type": "knowledgebase"}],
+        knowledgebases={
+            "items": [{"id": 5, "status": "ready"}, {"id": 6, "status": "denied"}],
+            "scalar_expression": "topic == 1",
+            "document_fragment_count": 3,
+            "recall_channels": ["dense"],
+            "knowledge_template_id": 0,
+            "space_id": "ignored",
+            "rejection_message": "empty",
+        },
+    )
+    snapshot = await ConfigSynchronizer(settings, platform).sync()
+    route = snapshot.mcp_routes[BUILTIN_NAME]
+    runtime = ToolRuntime(route, lambda: "rotated")
+    calls = []
+
+    async def send(self, request, **kwargs):
+        assert request.url.path == "/openapi/aidev/resource/v1/knowledgebase/query/"
+        assert "rotated" in request.headers["X-Bkapi-Authorization"]
+        body = json.loads(request.content)
+        assert body["knowledge_base_id"] == [5] and body["query"] == "topic"
+        assert body["filter"] == {"scalar": [{"expression": "topic == 1"}]}
+        assert body["recall_channels"] == ["dense"] and body["document_fragment_count"] == 3 and body["stream"] is False
+        assert not set(body) & {
+            "action",
+            "arguments",
+            "version",
+            "call_id",
+            "generation",
+            "reference_key",
+            "space_id",
+            "knowledge_template_id",
+        }
+        calls.append(body)
+        fixture = results("https://example.com/help")
+        data = (
+            {
+                "knowledge_content": fixture["passages"],
+                "reference_documents": [{"metadata": item} for item in fixture["sources"]],
+            }
+            if len(calls) == 1
+            else {}
+        )
+        return httpx.Response(200, json={"result": True, "data": data}, request=request)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    assert [tool["name"] for tool in await runtime.discover()] == ["knowledge_retrieval"]
+    events = []
+    with route.references.bind(events.append) as key:
+        args = {"query": "topic", "reference_key": key}
+        with pytest.raises(ValueError):
+            await runtime.call("knowledge_retrieval", {**args, "knowledge_base_id": [6]})
+        result = await runtime.call("knowledge_retrieval", args)
+        assert result["matched"] and result["reference_documents"][0]["citation_index"] == 1
+        assert result["reference_documents"][0]["url"] == PREVIEW
+        assert events[1].name == "knowledge_rag_result"
+        miss = await runtime.call("knowledge_retrieval", args)
+        assert not miss["matched"] and miss["rejection_message"] == "empty" and not miss["reference_documents"]
+    assert len(calls) == 2
