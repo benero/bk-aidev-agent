@@ -236,29 +236,32 @@ class ConfigSynchronizer:
                 return self._publish(bundle, packages, shared, volume_skills)
 
     async def _resolve_volume_skills(self, skills: list[dict[str, Any]], scratch: Path) -> list[tuple[dict, Path, str]]:
-        """优先读取只读卷。缺失时在私有暂存目录恢复同一版本，全部就绪后再发布。"""
+        """优先读取只读卷。未指定版本或卷不可见时直接从下载接口安装最新版本。"""
         skills_root = AGENT_VOLUME / "skills"
         seen: set[str] = set()
         resolved: list[tuple[dict, Path, str]] = []
         for skill in skills:
             code = skill.get("skill_code", "")
-            version = skill.get("version", "")
+            version = (skill.get("version") or "").strip() if isinstance(skill.get("version"), str) else ""
             if not NAME.fullmatch(code) or code in seen:
                 raise PlatformError("invalid or duplicate Skill code")
-            if not _SKILL_VERSION.fullmatch(version) or version in {".", ".."}:
+            if version and (not _SKILL_VERSION.fullmatch(version) or version in {".", ".."}):
                 raise PlatformError(f"invalid Skill version for {code}")
             seen.add(code)
-            skill_dir = skills_root / code / version
             attrs = {"aidev.skill.code": code, "aidev.skill.version": version}
             with startup_span(tracer, "adapter.skill.visibility", attributes=attrs) as span:
-                for attempt, delay in enumerate((0, 0.1, 0.3), start=1):
-                    if delay:
-                        await asyncio.sleep(delay)
-                    span.set_attribute("aidev.skill.checks", attempt)
-                    if self._skill_visible(skill_dir):
-                        span.set_attributes({"aidev.skill.visible": True, "aidev.skill.source": "volume"})
-                        break
-                else:
+                visible = False
+                if version:
+                    skill_dir = skills_root / code / version
+                    for attempt, delay in enumerate((0, 0.1, 0.3), start=1):
+                        if delay:
+                            await asyncio.sleep(delay)
+                        span.set_attribute("aidev.skill.checks", attempt)
+                        if self._skill_visible(skill_dir):
+                            span.set_attributes({"aidev.skill.visible": True, "aidev.skill.source": "volume"})
+                            visible = True
+                            break
+                if not visible:
                     span.set_attributes({"aidev.skill.visible": False, "aidev.skill.source": "download"})
                     skill_dir = scratch / code
                     with startup_span(
